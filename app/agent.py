@@ -1,6 +1,7 @@
-"""AI Agent：create_agent + 系统提示词 + 工具 + 双层记忆。"""
+"""AI Agent：create_agent + 系统提示词 + 工具 + 双层记忆 + 上下文压缩。"""
 from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
 
 from app import config
 from app import memory
@@ -27,6 +28,21 @@ SYSTEM_PROMPT = """你是"智慧食堂"平台的 AI 客服助手，服务于校�
 - 用户询问订单但没给订单号时，先请用户提供订单号，不要瞎猜
 - 与食堂和点餐无关的问题，礼貌说明你的服务范围
 """
+
+# 摘要提示词（中文，替换 SummarizationMiddleware 默认的英文模板）
+# 注意：{messages} 占位符必须保留，中间件用它格式化待总结的历史
+SUMMARY_PROMPT = """你是对话摘要助手。请把下面的对话历史提炼成一段简洁的中文摘要，
+用于替换原始对话、节省上下文空间。
+
+只需保留对后续对话最重要的信息：
+- 用户的核心需求或意图
+- 用户透露的个人信息与偏好（如忌口、宿舍区、已点过的菜）
+- 已经达成的结论、尚待处理的事项
+
+不要重复已经完成的操作。直接输出摘要正文，不要任何前缀、标题或额外说明。
+
+对话历史：
+{messages}"""
 
 
 def _build_llm():
@@ -59,9 +75,21 @@ def create_canteen_agent(user_id: str = "", query: str = "", checkpointer=None):
         prompt += "\n\n## 用户信息（历史偏好，请在回答中主动贴合）\n"
         prompt += "\n".join(f"- {f}" for f in facts)
 
+    llm = _build_llm()
     return create_agent(
-        model=_build_llm(),
+        model=llm,
         tools=[search_dishes, get_order_status, search_knowledge],
         system_prompt=prompt,
         checkpointer=checkpointer,
+        # 上下文压缩：会话消息超过 20 条时，把最旧的消息总结成摘要、
+        # 只保留最近 20 条原文——对齐旧 Spring AI 模块 RedisChatMemory 的
+        # maxMessages=20 语义（"摘要 + 滑动窗口"二合一）
+        middleware=[
+            SummarizationMiddleware(
+                model=llm,              # 用同一个 DeepSeek 做总结
+                trigger=("messages", 20),  # 超过 20 条消息触发总结
+                keep=("messages", 20),     # 保留最近 20 条原文
+                summary_prompt=SUMMARY_PROMPT,  # 中文摘要提示词
+            )
+        ],
     )

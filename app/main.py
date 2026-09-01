@@ -90,6 +90,11 @@ async def event_stream(message: str, session_id: str, user_id: str):
             kind = event["event"]
 
             if kind == "on_chat_model_stream":
+                # 过滤摘要生成的 token：SummarizationMiddleware 触发摘要时，
+                # 会以 metadata.lc_source="summarization" 再调一次模型，
+                # 这次调用的 token 不该推给前端，否则会泄露"## 摘要"内容
+                if event.get("metadata", {}).get("lc_source") == "summarization":
+                    continue
                 chunk = event["data"]["chunk"]
                 # 只推纯文本 token：工具调用参数走内部通道，不给前端
                 if chunk.content and not chunk.tool_call_chunks:
