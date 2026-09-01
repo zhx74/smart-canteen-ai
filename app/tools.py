@@ -1,0 +1,153 @@
+"""工具集：AI 的"手"，通过 HTTP 调用 Java 后端业务接口。
+
+鉴权约定：前端请求头里的用户 JWT 由 FastAPI 透传到工具，
+Java 拦截器从 token 解出 userId（BaseContext），订单归属校验全部在 Java 侧完成。
+"""
+import contextvars
+
+import httpx
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field
+
+from app import config
+from app import rag
+
+# ---------------------------------------------------------------------------
+# token 传递通道：FastAPI 请求头 -> ContextVar -> 工具函数
+#
+# 为什么用 contextvars：工具是由 agent（LLM）内部调用的，调用参数只包含
+# 模型生成的字段（keyword/order_id 等），token 不可能作为参数传进来。
+# ContextVar 在同一个请求（协程链）内全局可见、跨请求隔离，天然适合
+# 携带"每次请求一份"的上下文数据——等价于 Java 里 ThreadLocal 的异步版。
+# ---------------------------------------------------------------------------
+user_token: contextvars.ContextVar[str] = contextvars.ContextVar("user_token", default="")
+
+
+async def call_java(path: str) -> dict:
+    """调用 Java 后端接口的统一入口。
+
+    :param path: 接口路径，如 /user/dish/list
+    :return: Java 返回的 JSON（Result 结构：code/msg/data）
+    :raises httpx.HTTPError: 连接失败、超时等网络异常（由各工具自行降级）
+    """
+    async with httpx.AsyncClient(base_url=config.JAVA_API_BASE, timeout=10) as client:
+        # 用户端 JWT 的请求头名是 "authentication"（"token" 是管理端专用，别搞混）
+        resp = await client.get(path, headers={"authentication": user_token.get()})
+        resp.raise_for_status()
+        return resp.json()
+
+
+async def call_java_safe(path: str, action: str) -> str:
+    """调用 Java 并把一切异常翻译成"给模型看的文本"。
+
+    agent 的铁律：工具永不抛异常——把降级信息当正常结果返回，
+    模型读到后会自己组织人话回复（如"服务暂不可用"），链路不至于崩。
+    """
+    try:
+        return await call_java(path)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 401:
+            return {"code": 0, "msg": "用户登录已失效，请重新登录"}
+        return {"code": 0, "msg": f"{action}失败（HTTP {e.response.status_code}）"}
+    except httpx.HTTPError:
+        return {"code": 0, "msg": f"{action}服务暂时不可用，请稍后再试"}
+
+
+# ---------------------------------------------------------------------------
+# 菜品查询：直接调 Java 的关键词搜索接口（/user/dish/search）
+# 此前的 60s 进程内缓存已废弃——Java 侧加了搜索接口后，无需再拉全量本地过滤。
+# ---------------------------------------------------------------------------
+
+
+class SearchDishesInput(BaseModel):
+    """search_dishes 的参数定义。这个 docstring 和字段描述会被
+    转成 JSON Schema 发给 DeepSeek，是它决定'何时调用、怎么传参'的唯一依据。"""
+
+    keyword: str = Field(
+        default="",
+        description="口味或食材关键词，如'辣'、'面'、'麻辣'；查全部菜品则留空",
+    )
+
+
+@tool("search_dishes", args_schema=SearchDishesInput)
+async def search_dishes(keyword: str = "") -> str:
+    """搜索食堂在售菜品。当用户询问'有什么吃的''推荐菜品''有没有辣的/面食'等
+    与菜品相关的问题时使用。返回菜品的名称、价格和简介。"""
+
+    # 直接调 Java 的关键词搜索接口，留空查全部在售菜品
+    kw = keyword.strip()
+    path = f"/user/dish/search?keyword={kw}" if kw else "/user/dish/search"
+    result = await call_java_safe(path, "菜品查询")
+    if result.get("code") != 1:
+        return result.get("msg") or "菜品服务暂时不可用，请稍后再试"
+
+    dishes = result.get("data") or []
+    if not dishes:
+        return f'没有找到与"{keyword}"相关的在售菜品，可以换个关键词试试。'
+
+    # 最多给模型 5 条，防止上下文被撑爆，也逼它回答精炼
+    lines = [
+        f"{i}. {d.get('name')} - ¥{d.get('price')}：{d.get('description') or '暂无简介'}"
+        for i, d in enumerate(dishes[:5], 1)
+    ]
+    total = len(dishes)
+    more = f"\n（共 {total} 个相关菜品，以上为前 5 个）" if total > 5 else ""
+    return "\n".join(lines) + more
+
+
+class GetOrderStatusInput(BaseModel):
+    order_id: int = Field(description="订单ID，纯数字，如 1、25")
+
+
+@tool("get_order_status", args_schema=GetOrderStatusInput)
+async def get_order_status(order_id: int) -> str:
+    """查询订单的当前状态。当用户询问'我的订单到哪了''订单几号好了''订单状态'时使用。
+    用户没提供订单号时，不要调用本工具，直接请用户提供订单号。"""
+
+    result = await call_java_safe(f"/user/order/orderDetail/{order_id}", "订单查询")
+
+    # Java 的 Result 包装：code==1 成功，code==0 业务失败（msg 里是原因）
+    if result.get("code") != 1:
+        # 典型场景：订单不存在 / 不是当前用户的订单（Java 从 JWT 解 userId 校验归属）
+        return f"查询失败：{result.get('msg') or '订单不存在或无权查看'}"
+
+    order = result.get("data") or {}
+    status_map = {
+        1: "待付款", 2: "待接单", 3: "已接单",
+        4: "派送中", 5: "已完成", 6: "已取消",
+    }
+    status = status_map.get(order.get("status"), "未知状态")
+
+    return (
+        f"【订单详情】\n"
+        f"订单号：{order.get('number')}\n"
+        f"状态：{status}\n"
+        f"收货人：{order.get('consignee') or '未知'}\n"
+        f"地址：{order.get('address') or '未知'}\n"
+        f"金额：¥{order.get('amount') or '0'}"
+    )
+
+
+class SearchKnowledgeInput(BaseModel):
+    query: str = Field(
+        description="完整的自然语言查询。应包含食堂名或主题的完整描述，"
+                    "例如'大西北食堂的泡馍价格'而不是只传'泡馍'"
+    )
+
+
+@tool("search_knowledge", args_schema=SearchKnowledgeInput)
+async def search_knowledge(query: str) -> str:
+    """检索食堂与校园知识库。适用场景：食堂名称/位置/营业时间/支付方式/退款规则/
+    菜品介绍/校园设施/宿舍/图书馆/交通等一切与学校或食堂相关的咨询。
+    注意：查询的是静态知识库；实时的在售菜品和订单请用 search_dishes/get_order_status。"""
+
+    try:
+        hits = rag.search(query)
+    except Exception:
+        # embedding 接口挂了等情况：降级而不是让 agent 崩
+        return "知识库服务暂时不可用，请稍后再试。"
+
+    if not hits:
+        return f'知识库中没有找到与"{query}"相关的信息，建议用户换个问法或咨询食堂服务台。'
+
+    return "\n\n---\n\n".join(hits)

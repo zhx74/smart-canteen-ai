@@ -1,0 +1,20 @@
+# 环境变量文件（含 API Key）
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# FAISS 向量库（由脚本生成）
+storage/
+*.faiss
+
+# IDE
+.idea/
+.vscode/
+
+# 系统文件
+.DS_Store
+Thumbs.db

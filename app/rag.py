@@ -1,0 +1,203 @@
+"""RAG 知识库：分层切片 + DashScope embedding + Milvus 向量检索。
+
+设计要点（与实施方案一致）：
+- 分层切片：FAQ 按"问："切、菜单按食堂章节切、其余按 200 字/50 重叠切
+- 章节名加权：每片文本前缀 [章节名]，给 LLM 上下文带坐标
+- top_k=5，相似度阈值由回归集调优定稿为 0.42
+- 向量库用 Milvus（Lite 嵌入式模式，无需 Docker；切换 standalone 只改 URI）
+"""
+from pathlib import Path
+
+import logging
+
+from app import config
+
+log = logging.getLogger("smart-canteen-ai")
+
+# 检索参数（经回归集调优定稿：域内最低 0.620，域外两题 0.46 以下可拦；
+# "酒店"类语义近邻 0.625 阈值拦不住，由系统提示词在 LLM 层拒答）
+TOP_K = 5
+SIMILARITY_THRESHOLD = 0.55
+
+_embeddings = None
+_client = None
+
+
+def _get_embeddings():
+    """DashScope embedding（text-embedding-v3，1024 维）。
+
+    DeepSeek 没有 embedding 服务，所以这一环走 DashScope（key 在 .env 现成）。
+    """
+    global _embeddings
+    if _embeddings is None:
+        from langchain_community.embeddings import DashScopeEmbeddings
+        _embeddings = DashScopeEmbeddings(
+            model=config.EMBEDDING_MODEL,
+            dashscope_api_key=config.DASHSCOPE_API_KEY,
+        )
+    return _embeddings
+
+
+def _get_client():
+    """Milvus 客户端（Lite 嵌入式，URI 指向本地 .db 文件）。"""
+    global _client
+    if _client is None:
+        from pymilvus import MilvusClient
+        _client = MilvusClient(uri=config.MILVUS_URI)
+    return _client
+
+
+def _embedding_dim() -> int:
+    """取 embedding 维度（建 collection 需要，运行时探测一次）。"""
+    return len(_get_embeddings().embed_query("维度探测"))
+
+
+# ---------------------------------------------------------------------------
+# 分层切片
+# ---------------------------------------------------------------------------
+
+def load_documents() -> list[tuple[str, str]]:
+    """读取 knowledge/ 下全部 txt 语料。:return: [(文件名, 文本内容), ...]"""
+    docs = []
+    for f in sorted(config.KNOWLEDGE_DIR.glob("*.txt")):
+        docs.append((f.name, f.read_text(encoding="utf-8")))
+    return docs
+
+
+def _split_by_char(text: str, chunk_size: int = 200, overlap: int = 50) -> list[str]:
+    """按字符数切片（叙述性文本通用）。"""
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunks.append(text[start:end])
+        start = end - overlap
+    return chunks
+
+
+def _split_faq(text: str) -> list[tuple[str, str]]:
+    """FAQ 文件：按"问："切分，一问一片（问题+答案是完整语义单元）。"""
+    parts = text.split("问：")
+    chunks = []
+    for part in parts[1:]:  # 第 0 段是文件标题，跳过
+        chunk = "问：" + part.strip()
+        title = chunk.split("\n")[0][:30]
+        chunks.append((chunk, f"FAQ·{title}"))
+    return chunks
+
+
+def _split_menu_by_section(text: str) -> list[tuple[str, str]]:
+    """菜单明细文件：按"一、二、三..."章节切，每个食堂一片，绝不串台。"""
+    import re
+    sections = re.split(r"(?=^[一二三四五六七八九十]+、)", text, flags=re.MULTILINE)
+    chunks = []
+    for sec in sections:
+        sec = sec.strip()
+        if not sec or len(sec) < 20:
+            continue
+        title = sec.split("\n")[0][:30]
+        chunks.append((sec, title))
+    return chunks
+
+
+_SPECIAL_SPLITTERS = {
+    "canteen_faq.txt": _split_faq,
+    "canteen_menu_details.txt": _split_menu_by_section,
+}
+
+
+def split_documents() -> tuple[list[str], list[dict]]:
+    """全库切片入口：按文件类型选切法，每片文本前缀 [章节名]。"""
+    texts, metadatas = [], []
+    for filename, content in load_documents():
+        splitter = _SPECIAL_SPLITTERS.get(filename)
+        if splitter:
+            for chunk, title in splitter(content):
+                texts.append(f"[{title}] {chunk}")
+                metadatas.append({"source": filename, "section": title})
+        else:
+            for i, chunk in enumerate(_split_by_char(content)):
+                title = f"{filename}·第{i + 1}段"
+                texts.append(f"[{title}] {chunk}")
+                metadatas.append({"source": filename, "section": title})
+    return texts, metadatas
+
+
+def split_chunks(text: str, chunk_size: int = 200, overlap: int = 50) -> list[str]:
+    return _split_by_char(text, chunk_size, overlap)
+
+
+# ---------------------------------------------------------------------------
+# 建库与检索
+# ---------------------------------------------------------------------------
+
+def build_index() -> int:
+    """语料 -> embedding -> 写入 Milvus collection。:return: 切片数"""
+    texts, metadatas = split_documents()
+    if not texts:
+        raise RuntimeError("knowledge/ 目录下没有找到语料文件")
+
+    client = _get_client()
+    dim = _embedding_dim()
+
+    # 重建：先删旧 collection 再建（语料更新后重跑本脚本即可）
+    if client.has_collection(config.MILVUS_COLLECTION):
+        client.drop_collection(config.MILVUS_COLLECTION)
+    client.create_collection(
+        config.MILVUS_COLLECTION,
+        dimension=dim,
+        metric_type="COSINE",  # 余弦相似度，score 即相似度（越大越相关）
+    )
+
+    embeddings = _get_embeddings()
+    # 分批插入，避免一次性 embedding 过多触发限流
+    BATCH = 25
+    for start in range(0, len(texts), BATCH):
+        batch_texts = texts[start:start + BATCH]
+        batch_meta = metadatas[start:start + BATCH]
+        vecs = embeddings.embed_documents(batch_texts)
+        data = [
+            {
+                "id": start + i,
+                "vector": vecs[i],
+                "text": batch_texts[i],
+                "source": batch_meta[i]["source"],
+                "section": batch_meta[i]["section"],
+            }
+            for i in range(len(batch_texts))
+        ]
+        client.insert(config.MILVUS_COLLECTION, data=data)
+    return len(texts)
+
+
+def search(query: str, top_k: int = TOP_K) -> list[str]:
+    """检索与 query 最相关的 top_k 个知识片段（Milvus COSINE 检索）。"""
+    from pymilvus import MilvusClient
+
+    client = _get_client()
+    if not client.has_collection(config.MILVUS_COLLECTION):
+        # 未建库：懒加载自动建（首次会调 embedding）
+        n = build_index()
+        print(f"[rag] 首次建库完成，共 {n} 个切片")
+        client = _get_client()
+
+    qvec = _get_embeddings().embed_query(query)
+    # 检索前确保 collection 已加载到内存（Milvus 要求 load 后才能 search）
+    try:
+        client.load_collection(config.MILVUS_COLLECTION)
+    except Exception:
+        pass  # 已加载时重复 load 会报错，忽略
+    results = client.search(
+        config.MILVUS_COLLECTION,
+        data=[qvec],
+        limit=top_k,
+        output_fields=["text"],
+    )
+
+    hits = []
+    for hit in results[0]:  # 单个 query，取第 0 个结果列表
+        score = hit["distance"]  # COSINE 度量下 distance = 余弦相似度
+        if score >= SIMILARITY_THRESHOLD:
+            hits.append(hit["entity"]["text"])
+    log.info("[rag] 检索「%s」命中 %s 片", query[:30], len(hits))
+    return hits
