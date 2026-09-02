@@ -22,18 +22,15 @@ JAVA_API_BASE: str = os.getenv("JAVA_API_BASE", "http://localhost:8080")
 # AI 服务端口
 AI_PORT: int = int(os.getenv("AI_PORT", "8001"))
 
-# 短期记忆（checkpointer）：PostgreSQL
-# 生产形态：多实例共享会话状态；本机 PG 17 在 5432
-PG_DSN: str = os.getenv(
-    "PG_DSN", "postgresql://postgres:1234@127.0.0.1:5432/canteen_ai"
-)
+# 短期记忆（checkpointer）+ 长期记忆（user_facts）：PostgreSQL
+# 真实连接串放 .env（含密码，不入 Git）；此处默认值仅作占位提示
+PG_DSN: str = os.getenv("PG_DSN", "postgresql://USER:PASSWORD@127.0.0.1:5432/canteen_ai")
 
 # 知识库语料目录与向量库存储目录（项目根下）
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
 KNOWLEDGE_DIR: Path = BASE_DIR / "knowledge"
 STORAGE_DIR: Path = BASE_DIR / "storage"
 
-# 长期记忆（用户事实真相源）：也存 PostgreSQL（user_facts 表）
-# RAG 向量库：Milvus（URI 指向本地文件，用 Milvus Lite 嵌入式模式，无需 Docker）
-MILVUS_URI: str = os.getenv("MILVUS_URI", str(BASE_DIR / "storage" / "milvus.db"))
+# RAG 向量库：Milvus（Lite 嵌入式模式，URI 指向本地文件，无需 Docker）
+MILVUS_URI: str = os.getenv("MILVUS_URI", str(STORAGE_DIR / "milvus.db"))
 MILVUS_COLLECTION: str = os.getenv("MILVUS_COLLECTION", "canteen_knowledge")
