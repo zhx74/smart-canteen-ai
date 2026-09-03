@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.errors import GraphRecursionError
 
 from app import config
 from app import memory
@@ -80,7 +81,11 @@ async def event_stream(message: str, session_id: str, user_id: str):
         user_id=user_id, query=message, checkpointer=_checkpointer
     )
     # thread_id = session_id：checkpointer 按它隔离会话，重进会话历史还在
-    run_config = {"configurable": {"thread_id": session_id}}
+    # recursion_limit：ReAct 循环熔断（见 config.RECURSION_LIMIT）
+    run_config = {
+        "configurable": {"thread_id": session_id},
+        "recursion_limit": config.RECURSION_LIMIT,
+    }
     inputs = {"messages": [{"role": "user", "content": message}]}
 
     full_answer = ""
@@ -122,6 +127,15 @@ async def event_stream(message: str, session_id: str, user_id: str):
                 daemon=True,
             ).start()
 
+        yield 'data: {"done": true}\n\n'
+    except GraphRecursionError:
+        # ReAct 熔断：步数耗尽仍未收敛。给用户友好提示而不是报错
+        log.warning("[agent] ReAct 循环达到步数上限(%s)，熔断", config.RECURSION_LIMIT)
+        data = json.dumps(
+            {"content": "这个问题有点复杂，我处理不过来啦 😥 可以拆成几个小问题分开问我试试～"},
+            ensure_ascii=False,
+        )
+        yield f"data: {data}\n\n"
         yield 'data: {"done": true}\n\n'
     except Exception as e:
         data = json.dumps({"error": f"AI 服务暂时不可用：{e}"}, ensure_ascii=False)

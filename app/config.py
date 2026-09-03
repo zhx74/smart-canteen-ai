@@ -34,3 +34,7 @@ STORAGE_DIR: Path = BASE_DIR / "storage"
 # RAG 向量库：Milvus（Lite 嵌入式模式，URI 指向本地文件，无需 Docker）
 MILVUS_URI: str = os.getenv("MILVUS_URI", str(STORAGE_DIR / "milvus.db"))
 MILVUS_COLLECTION: str = os.getenv("MILVUS_COLLECTION", "canteen_knowledge")
+
+# ReAct 循环熔断：LangGraph 图执行步数上限（1 轮工具调用消耗 2 步 + 最终回答 1 步）
+# 15 步 = 最多 7 轮工具调用；正常客服请求实测消耗 3~5 步，余量 3 倍且成本上界收紧
+RECURSION_LIMIT: int = int(os.getenv("RECURSION_LIMIT", "15"))
