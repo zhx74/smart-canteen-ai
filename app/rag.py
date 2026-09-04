@@ -363,11 +363,16 @@ def _search(query: str, top_k: int = TOP_K) -> list[dict]:
     )
 
     rich = []
+    seen: set[str] = set()
     for hit in results[0]:  # 单个 query，取第 0 个结果列表
         score = hit["distance"]  # COSINE 度量下 distance = 余弦相似度
         if score >= SIMILARITY_THRESHOLD:
+            text = hit["entity"]["text"]
+            if text in seen:
+                continue  # Milvus Lite 偶发重复返回同一条：去重防污染上下文
+            seen.add(text)
             rich.append({
-                "text": hit["entity"]["text"],
+                "text": text,
                 "source": hit["entity"].get("source", ""),
                 "section": hit["entity"].get("section", ""),
                 "score": round(score, 4),
