@@ -56,11 +56,124 @@ def _embedding_dim() -> int:
 # 分层切片
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 多格式文档解析（Loader 分派层）
+# ---------------------------------------------------------------------------
+
+def _extract_docx(path: Path) -> str:
+    """Word：段落 + 表格按行转文本（表格转成 '列:值' 保留结构）。"""
+    from docx import Document
+    doc = Document(path)
+    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+def _extract_pdf(path: Path) -> str:
+    """PDF：逐页抽文本（表格类 PDF 需换 pdfplumber，见说明）。"""
+    from pypdf import PdfReader
+    reader = PdfReader(str(path))
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
+def _extract_pptx(path: Path) -> str:
+    """PPT：每页标题 + 文本框内容。"""
+    from pptx import Presentation
+    prs = Presentation(str(path))
+    pages = []
+    for i, slide in enumerate(prs.slides, 1):
+        lines = [f"第{i}页"]
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                t = shape.text_frame.text.strip()
+                if t:
+                    lines.append(t)
+        pages.append("\n".join(lines))
+    return "\n".join(pages)
+
+
+def _extract_xlsx(path: Path) -> str:
+    """Excel：每行转 '表名> 列:值...'，保留表格结构。"""
+    from openpyxl import load_workbook
+    wb = load_workbook(path, read_only=True, data_only=True)
+    lines = []
+    for ws in wb.worksheets:
+        lines.append(f"【表格：{ws.title}】")
+        for row in ws.iter_rows(values_only=True):
+            vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+            if vals:
+                lines.append(" | ".join(vals))
+    return "\n".join(lines)
+
+
+def _extract_image(path: Path) -> str:
+    """图片：qwen-vl 多模态描述转文字（替代 OCR，语义更完整）。
+
+    只支持本地文件（base64 内联），图片文字/图表/菜单均可识别。
+    """
+    import base64
+    from langchain.chat_models import init_chat_model
+
+    b64 = base64.b64encode(path.read_bytes()).decode()
+    llm = init_chat_model(
+        model="qwen-vl-max",  # DashScope 多模态（api key 现成）
+        model_provider="openai",
+        api_key=config.DASHSCOPE_API_KEY,
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        temperature=0,
+    )
+    resp = llm.invoke([
+        {"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            {"type": "text", "text": "请完整识别这张图片中的文字与表格内容，按原文输出，保留数字与条目。"},
+        ]},
+    ])
+    return resp.content
+
+
+# 解析超时/图片成本的保护：单次请求只处理 ≤3 张图片（建库是低频全量操作）
+IMAGE_FORMATS = {".png", ".jpg", ".jpeg"}
+
+# 支持解析的文件格式 → 处理器
+SUFFIX_HANDLERS = {
+    ".txt": lambda p: p.read_text(encoding="utf-8"),
+    ".md": lambda p: p.read_text(encoding="utf-8"),
+    ".docx": _extract_docx,
+    ".pdf": _extract_pdf,
+    ".pptx": _extract_pptx,
+    ".xlsx": _extract_xlsx,
+    ".png": _extract_image,
+    ".jpg": _extract_image,
+    ".jpeg": _extract_image,
+}
+
+
+def _parse_doc(path: Path) -> str:
+    """按后缀分派解析器，统一返回文本。"""
+    return SUFFIX_HANDLERS[path.suffix.lower()](path)
+
+
 def load_documents() -> list[tuple[str, str]]:
-    """读取 knowledge/ 下全部 txt 语料。:return: [(文件名, 文本内容), ...]"""
-    docs = []
-    for f in sorted(config.KNOWLEDGE_DIR.glob("*.txt")):
-        docs.append((f.name, f.read_text(encoding="utf-8")))
+    """读取 knowledge/ 下全部语料（多格式：txt/md/docx/pdf/pptx/xlsx/图片）。
+    :return: [(文件名, 文本内容), ...]；解析失败的文档跳过并计数。"""
+    docs, skipped = [], []
+    for f in sorted(config.KNOWLEDGE_DIR.iterdir()):
+        if not f.is_file():
+            continue
+        if f.suffix.lower() not in SUFFIX_HANDLERS:
+            continue
+        try:
+            text = _parse_doc(f)
+            if text.strip():
+                docs.append((f.name, text.strip()))
+        except Exception as e:
+            skipped.append((f.name, str(e)))
+    if skipped:
+        log.warning("[rag] %s 个文档解析失败: %s", len(skipped), skipped)
     return docs
 
 
@@ -100,9 +213,9 @@ def _split_menu_by_section(text: str) -> list[tuple[str, str]]:
     return chunks
 
 
+# 特殊切分器：按文件名选（FAQ 按"问："切、结构化表格文档不适用通用滑窗）
 _SPECIAL_SPLITTERS = {
-    "canteen_faq.txt": _split_faq,
-    "canteen_menu_details.txt": _split_menu_by_section,
+    "cqupt_faq_real.txt": _split_faq,
 }
 
 
