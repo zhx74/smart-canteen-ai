@@ -338,8 +338,8 @@ def build_index() -> int:
     return len(texts)
 
 
-def search(query: str, top_k: int = TOP_K) -> list[str]:
-    """检索与 query 最相关的 top_k 个知识片段（Milvus COSINE 检索）。"""
+def _search(query: str, top_k: int = TOP_K) -> list[dict]:
+    """检索与 query 最相关的 top_k 个知识片段（Milvus COSINE 检索），返回结构化记录。"""
     from pymilvus import MilvusClient
 
     client = _get_client()
@@ -359,13 +359,28 @@ def search(query: str, top_k: int = TOP_K) -> list[str]:
         config.MILVUS_COLLECTION,
         data=[qvec],
         limit=top_k,
-        output_fields=["text"],
+        output_fields=["text", "source", "section"],
     )
 
-    hits = []
+    rich = []
     for hit in results[0]:  # 单个 query，取第 0 个结果列表
         score = hit["distance"]  # COSINE 度量下 distance = 余弦相似度
         if score >= SIMILARITY_THRESHOLD:
-            hits.append(hit["entity"]["text"])
-    log.info("[rag] 检索「%s」命中 %s 片", query[:30], len(hits))
-    return hits
+            rich.append({
+                "text": hit["entity"]["text"],
+                "source": hit["entity"].get("source", ""),
+                "section": hit["entity"].get("section", ""),
+                "score": round(score, 4),
+            })
+    log.info("[rag] 检索「%s」命中 %s 片", query[:30], len(rich))
+    return rich
+
+
+def search_rich(query: str, top_k: int = TOP_K) -> list[dict]:
+    """结构化检索：返回 [{"text","source","section","score"}]，可溯源/按来源过滤。"""
+    return _search(query, top_k)
+
+
+def search(query: str, top_k: int = TOP_K) -> list[str]:
+    """兼容旧接口的检索：只返回文本片段列表（自带 [文件名·标题] 前缀）。"""
+    return [r["text"] for r in _search(query, top_k)]
