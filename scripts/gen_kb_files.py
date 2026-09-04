@@ -104,9 +104,7 @@ def make_life_handbook_pdf():
     pdfmetrics.registerFont(TTFont("SimHei", FONT_SIMHEI))
     st = ParagraphStyle("cn", fontName="SimHei", fontSize=10.5, leading=16)
     h1 = ParagraphStyle("h1", parent=st, fontSize=16, spaceAfter=10)
-    text = """重邮校园生活服务手册（整理自宿管会/后勤公开资料，以当年公布为准）
-
-宿舍水电与作息
+    text = """宿舍水电与作息
 洗澡热水供应三个时段：早上 6:30-7:30、中午 11:30-14:00、晚上 16:30-23:30，刷卡取水。
 照明电每日 23:30 断电，节假日 24:00，早上 6:00 恢复；插座电源冬季凌晨 2:00 断电、节假日通宵供电。
 校园网每日 24:00 至次日 6:00 断网，节假日不断网。
