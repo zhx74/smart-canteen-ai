@@ -4,6 +4,7 @@
 Java 拦截器从 token 解出 userId（BaseContext），订单归属校验全部在 Java 侧完成。
 """
 import contextvars
+import logging
 
 import httpx
 from langchain_core.tools import tool
@@ -11,6 +12,8 @@ from pydantic import BaseModel, Field
 
 from app import config
 from app import rag
+
+log = logging.getLogger("smart-canteen-ai")  # 复用 main.py 配置的 logger（同进程共享 handler）
 
 # ---------------------------------------------------------------------------
 # token 传递通道：FastAPI 请求头 -> ContextVar -> 工具函数
@@ -142,12 +145,17 @@ async def search_knowledge(query: str) -> str:
     注意：查询的是静态知识库；实时的在售菜品和订单请用 search_dishes/get_order_status。"""
 
     try:
-        hits = rag.search(query)
+        rich = rag.search_rich(query)
     except Exception:
         # embedding 接口挂了等情况：降级而不是让 agent 崩
+        log.warning("[rag] 检索异常（降级返回）: %s", query[:30])
         return "知识库服务暂时不可用，请稍后再试。"
 
-    if not hits:
+    if not rich:
+        log.info("[rag] 检索「%s」无命中", query[:30])
         return f'知识库中没有找到与"{query}"相关的信息，建议用户换个问法或咨询食堂服务台。'
 
-    return "\n\n---\n\n".join(hits)
+    # 溯源日志：命中来自哪个文件的哪个区块、相似度多少
+    for h in rich:
+        log.info("[rag] 命中 %.3f < %s · %s >", h["score"], h["source"], h["section"])
+    return "\n\n---\n\n".join(h["text"] for h in rich)
