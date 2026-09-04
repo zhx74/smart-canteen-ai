@@ -61,26 +61,29 @@ def _embedding_dim() -> int:
 # ---------------------------------------------------------------------------
 
 def _extract_docx(path: Path) -> str:
-    """Word：段落 + 表格按行转文本（表格转成 '列:值' 保留结构）。"""
+    """Word：段落空行分块；每个表格整体一个块（表头+全部行≈200字，
+    是完整语义单元，不宜再拆成单行——单行 embedding 太弱）。"""
     from docx import Document
     doc = Document(path)
-    parts = [p.text for p in doc.paragraphs if p.text.strip()]
+    blocks = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
     for table in doc.tables:
+        rows = []
         for row in table.rows:
             cells = [c.text.strip() for c in row.cells]
-            parts.append(" | ".join(cells))
-    return "\n".join(parts)
+            rows.append(" | ".join(cells))
+        blocks.append("\n".join(rows))  # 表内不空行 → 整表一块
+    return "\n\n".join(blocks)
 
 
 def _extract_pdf(path: Path) -> str:
-    """PDF：逐页抽文本（表格类 PDF 需换 pdfplumber，见说明）。"""
+    """PDF：逐页抽文本（叙述型 PDF，走滑窗切片）。"""
     from pypdf import PdfReader
     reader = PdfReader(str(path))
-    return "\n".join(page.extract_text() or "" for page in reader.pages)
+    return "\n\n".join(page.extract_text() or "" for page in reader.pages)
 
 
 def _extract_pptx(path: Path) -> str:
-    """PPT：每页标题 + 文本框内容。"""
+    """PPT：每页标题 + 文本框内容，页与页空行分隔。"""
     from pptx import Presentation
     prs = Presentation(str(path))
     pages = []
@@ -92,21 +95,21 @@ def _extract_pptx(path: Path) -> str:
                 if t:
                     lines.append(t)
         pages.append("\n".join(lines))
-    return "\n".join(pages)
+    return "\n\n".join(pages)  # 每页独立成块
 
 
 def _extract_xlsx(path: Path) -> str:
-    """Excel：每行转 '表名> 列:值...'，保留表格结构。"""
+    """Excel：每个 sheet 一个表头块，每个数据行独立成块（行即语义单元）。"""
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True, data_only=True)
-    lines = []
+    blocks = []
     for ws in wb.worksheets:
-        lines.append(f"【表格：{ws.title}】")
+        blocks.append(f"【表格：{ws.title}】")
         for row in ws.iter_rows(values_only=True):
             vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
             if vals:
-                lines.append(" | ".join(vals))
-    return "\n".join(lines)
+                blocks.append(" | ".join(vals))
+    return "\n\n".join(blocks)  # 每行独立成块
 
 
 def _extract_image(path: Path) -> str:
@@ -213,26 +216,47 @@ def _split_menu_by_section(text: str) -> list[tuple[str, str]]:
     return chunks
 
 
-# 特殊切分器：按文件名选（FAQ 按"问："切、结构化表格文档不适用通用滑窗）
+# 特殊切分器：按文件名选（FAQ 按"问："切）
 _SPECIAL_SPLITTERS = {
     "cqupt_faq_real.txt": _split_faq,
 }
 
+# 形态感知切片：结构化解析产物（docx/xlsx/pptx/png）按逻辑块切——
+# 解析器已把每段/每表行/每页用空行分隔成"自包含语义块"，
+# 小块直接独立成片（表格一行就是完整事实），超长块才退回滑窗
+_BLOCK_SPLIT_EXTS = {".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".md"}
+_BLOCK_MAX = 450  # 超过此长度的块（叙述长段）内部再做 200/50 滑窗
+
+
+def _split_by_block(text: str) -> list[tuple[str, str]]:
+    """按空行分隔的逻辑块切：块 ≤450 字独立成片，超长块内滑窗。"""
+    chunks = []
+    for i, block in enumerate(text.split("\n\n"), 1):
+        block = block.strip()
+        if not block:
+            continue
+        if len(block) <= _BLOCK_MAX:
+            chunks.append((block, f"块{i}"))
+        else:
+            for j, sub in enumerate(_split_by_char(block), 1):
+                chunks.append((sub, f"块{i}-{j}"))
+    return chunks
+
 
 def split_documents() -> tuple[list[str], list[dict]]:
-    """全库切片入口：按文件类型选切法，每片文本前缀 [章节名]。"""
+    """全库切片入口：形态感知分派——FAQ 按问切、结构化格式按块切、叙述文本滑窗。"""
     texts, metadatas = [], []
     for filename, content in load_documents():
-        splitter = _SPECIAL_SPLITTERS.get(filename)
-        if splitter:
-            for chunk, title in splitter(content):
-                texts.append(f"[{title}] {chunk}")
-                metadatas.append({"source": filename, "section": title})
-        else:
-            for i, chunk in enumerate(_split_by_char(content)):
-                title = f"{filename}·第{i + 1}段"
-                texts.append(f"[{title}] {chunk}")
-                metadatas.append({"source": filename, "section": title})
+        ext = Path(filename).suffix.lower()
+        if filename in _SPECIAL_SPLITTERS:
+            paired = _SPECIAL_SPLITTERS[filename](content)
+        elif ext in _BLOCK_SPLIT_EXTS:
+            paired = _split_by_block(content)
+        else:  # 叙述文本：txt / pdf
+            paired = [(c, f"段{i + 1}") for i, c in enumerate(_split_by_char(content))]
+        for chunk, title in paired:
+            texts.append(f"[{filename}·{title}] {chunk}")
+            metadatas.append({"source": filename, "section": title})
     return texts, metadatas
 
 
