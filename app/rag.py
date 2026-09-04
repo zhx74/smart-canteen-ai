@@ -216,9 +216,40 @@ def _split_menu_by_section(text: str) -> list[tuple[str, str]]:
     return chunks
 
 
-# 特殊切分器：按文件名选（FAQ 按"问："切）
+def _split_marked(text: str) -> list[tuple[str, str]]:
+    """按 '## ' 标题行切块（多主题叙述文件用）：每个主题独立成片，绝不串台。
+    标题行成为该片的 section 名（也即 [文件名·主题] 前缀，参与 embedding）。"""
+    chunks, cur_title, buf = [], None, []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if buf and cur_title:
+                block = "\n".join(buf).strip()
+                if len(block) <= _BLOCK_MAX:
+                    chunks.append((block, cur_title))
+                else:  # 单主题超长：块内滑窗
+                    for j, sub in enumerate(_split_by_char(block), 1):
+                        chunks.append((sub, f"{cur_title}-{j}"))
+            cur_title, buf = line[3:].strip(), []
+        elif line.strip():
+            buf.append(line)
+    if buf and cur_title:
+        block = "\n".join(buf).strip()
+        if len(block) <= _BLOCK_MAX:
+            chunks.append((block, cur_title))
+        else:
+            for j, sub in enumerate(_split_by_char(block), 1):
+                chunks.append((sub, f"{cur_title}-{j}"))
+    return chunks
+
+
+# 特殊切分器：按文件名选（FAQ 按"问："切、多主题叙述按 '## ' 标题切）
 _SPECIAL_SPLITTERS = {
     "cqupt_faq_real.txt": _split_faq,
+    "cqupt_real_food_guide.txt": _split_marked,
+    "campus_surroundings.txt": _split_marked,
+    "campus_bus_network.txt": _split_marked,
+    "campus_buildings.txt": _split_marked,
+    "freshman_report.txt": _split_marked,
 }
 
 # 形态感知切片：结构化解析产物（docx/xlsx/pptx/png）按逻辑块切——
