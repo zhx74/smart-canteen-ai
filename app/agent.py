@@ -52,6 +52,8 @@ def _build_llm():
         api_key=config.DEEPSEEK_API_KEY,
         base_url=config.LLM_BASE_URL,
         temperature=0.7,
+        timeout=30,      # LLM 调用超时熔断：DeepSeek 挂起时 30s 必断（openai 客户端默认 600s）
+        max_retries=1,   # 超时不放大：最多重试 1 次，单请求最长 ~60s 而非 3 倍叠加
     )
 
 

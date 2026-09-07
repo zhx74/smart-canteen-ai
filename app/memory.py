@@ -89,6 +89,8 @@ def extract_facts(user_msg: str, ai_msg: str) -> list[dict]:
         api_key=config.DEEPSEEK_API_KEY,
         base_url=config.LLM_BASE_URL,
         temperature=0,
+        timeout=30,      # 后台抽取线程超时兜底：不阻塞主链路，也不无限挂起
+        max_retries=1,
     )
     attrs = "、".join(ATTRIBUTES)
     prompt = f"""从对话中抽取"用户本人的持久性画像"，每条标注属性（仅限：{attrs}）。
