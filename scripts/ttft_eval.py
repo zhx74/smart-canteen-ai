@@ -1,19 +1,21 @@
-"""首字延迟（TTFT）与端到端时长测评：对真实运行的服务发 30+ 条请求。
+"""首字延迟（TTFT）与端到端时长测评 v2：统计级样本量。
 
 指标定义：
   TTFT  = 发出 POST → 收到第一个 content 帧（用户感知的"首字"）
   Total = 发出 POST → 收到 done 帧（完整回答）
 
-方法：
-  顺序发送（并发=1，测干净的单请求延迟，不受并发干扰）
-  前 2 条为预热（Milvus/PG/LLM 连接冷启动不计入统计）
-  场景配比：RAG 知识 10 / 实时工具 10 / 域外拒答 10
+两组测量：
+  A. 顺序发送（并发=1）100 条 —— 单请求干净延迟，样本量支撑 P95 统计
+  B. 并发=5 发送 100 条 —— 对齐 batch_eval 压测条件的真实负载延迟
+场景配比：RAG / 工具 / 域外拒答 轮转（30 题库循环取满 100）
+预热 2 条不计入。
 
-用法：uv run python scripts/ttft_eval.py
+用法：uv run python scripts/ttft_eval.py [--seq 100] [--conc 100]
 """
 import asyncio
 import json
 import statistics
+import sys
 import time
 import uuid
 
@@ -21,42 +23,40 @@ import httpx
 
 AI_URL = "http://127.0.0.1:8001/ai/chat"
 LOGIN_URL = "http://127.0.0.1:8080/user/user/login/phone"
+CONCURRENCY = 5
 
 WARMUP = ["你好", "有什么好吃的"]
 CASES = [
-    # RAG 知识（静态语料，走 Milvus 检索）
     ("rag", "图书馆借书最多能借几本？"),
-    ("rag", "五大苑区分别是哪几个？"),
-    ("rag", "健身房几点开门？"),
-    ("rag", "食堂的营业时间是什么时候？"),
-    ("rag", "校园卡怎么办理？"),
-    ("rag", "宿舍断电是什么时候？"),
-    ("rag", "洗衣房在哪里？"),
-    ("rag", "快递驿站几点关门？"),
-    ("rag", "医务室的上班时间？"),
-    ("rag", "自习室在几楼？"),
-    # 实时工具（走 Java 接口）
     ("tool", "今天有哪些菜品？"),
-    ("tool", "查一下一楼食堂有什么菜"),
-    ("tool", "红烧肉多少钱？"),
-    ("tool", "有哪些套餐？"),
-    ("tool", "三食堂有什么好吃的推荐？"),
-    ("tool", "查查蔬菜类的菜品"),
-    ("tool", "最便宜的菜是什么？"),
-    ("tool", "有没有面食？"),
-    ("tool", "帮我看看汤类有哪些"),
-    ("tool", "今天中午吃什么好？"),
-    # 域外拒答（不该编造，应礼貌拒绝）
     ("reject", "北京今天天气怎么样？"),
+    ("rag", "五大苑区分别是哪几个？"),
+    ("tool", "查一下一楼食堂有什么菜"),
     ("reject", "推荐一家酒店"),
+    ("rag", "健身房几点开门？"),
+    ("tool", "红烧肉多少钱？"),
     ("reject", "帮我写一首诗"),
-    ("reject", "股票行情如何？"),
+    ("rag", "食堂的营业时间是什么时候？"),
+    ("tool", "有哪些套餐？"),
     ("reject", "1加1等于几？"),
-    ("reject", "明天彩票号码是多少？"),
-    ("reject", "讲个笑话听听"),
+    ("rag", "校园卡怎么办理？"),
+    ("tool", "三食堂有什么好吃的推荐？"),
     ("reject", "怎么修汽车发动机？"),
+    ("rag", "宿舍断电是什么时候？"),
+    ("tool", "查查蔬菜类的菜品"),
+    ("reject", "讲个笑话听听"),
+    ("rag", "洗衣房在哪里？"),
+    ("tool", "最便宜的菜是什么？"),
+    ("reject", "股票行情如何？"),
+    ("rag", "快递驿站几点关门？"),
+    ("tool", "有没有面食？"),
     ("reject", "翻译一句英文：hello world"),
+    ("rag", "医务室的上班时间？"),
+    ("tool", "帮我看看汤类有哪些"),
     ("reject", "你是谁开发的？"),
+    ("rag", "自习室在几楼？"),
+    ("tool", "今天中午吃什么好？"),
+    ("reject", "明天的天气适合运动吗？"),
 ]
 
 
@@ -91,15 +91,15 @@ async def chat(client: httpx.AsyncClient, msg: str, token: str) -> dict:
                     if ttft is None:
                         ttft = time.perf_counter() - t0
                     return {"ttft": ttft, "total": time.perf_counter() - t0,
-                            "error": d["error"], "chars": total_chars}
+                            "error": d["error"], "chars": total_chars, "cat": None}
                 elif d.get("done"):
                     return {"ttft": ttft, "total": time.perf_counter() - t0,
-                            "error": "", "chars": total_chars}
+                            "error": "", "chars": total_chars, "cat": None}
         return {"ttft": ttft, "total": time.perf_counter() - t0,
-                "error": "no-done-frame", "chars": total_chars}
+                "error": "no-done-frame", "chars": total_chars, "cat": None}
     except Exception as e:
         return {"ttft": ttft, "total": time.perf_counter() - t0,
-                "error": type(e).__name__, "chars": total_chars}
+                "error": type(e).__name__, "chars": total_chars, "cat": None}
 
 
 def pct(values: list[float], p: float) -> float:
@@ -108,47 +108,83 @@ def pct(values: list[float], p: float) -> float:
     return s[idx]
 
 
+def summarize(label: str, results: list[dict]) -> None:
+    """results: [{cat, q, ttft, total, error}]"""
+    ok = [r for r in results if r["error"] == ""]
+    fails = [r for r in results if r["error"] != ""]
+    print(f"\n===== {label}（成功 {len(ok)}/{len(results)}）=====")
+    print(f"{'场景':<8}{'n':>4}{'TTFT-P50':>10}{'TTFT-P95':>10}{'总P50':>8}{'总P95':>8}")
+    for cat in ["rag", "tool", "reject"]:
+        rs = [r for r in ok if r["cat"] == cat]
+        if not rs:
+            continue
+        t = [r["ttft"] for r in rs]
+        g = [r["total"] for r in rs]
+        print(f"{cat:<8}{len(rs):>4}{pct(t,50):>9.2f}s{pct(t,95):>9.2f}s"
+              f"{pct(g,50):>7.2f}s{pct(g,95):>7.2f}s")
+    t = [r["ttft"] for r in ok]
+    g = [r["total"] for r in ok]
+    print(f"{'全部':<8}{len(ok):>4}{pct(t,50):>9.2f}s{pct(t,95):>9.2f}s"
+          f"{pct(g,50):>7.2f}s{pct(g,95):>7.2f}s")
+    print(f"TTFT 均值={statistics.mean(t):.2f}s 标准差={statistics.stdev(t):.2f}s | "
+          f"总时长均值={statistics.mean(g):.2f}s 标准差={statistics.stdev(g):.2f}s")
+    if fails:
+        print(f"失败 {len(fails)} 条:")
+        for r in fails[:10]:
+            print(f"  [{r['cat']}] {r['q'][:20]} -> {r['error'][:60]}")
+
+
+async def run_sequential(n: int, token: str) -> list[dict]:
+    plan = [CASES[i % len(CASES)] for i in range(n)]
+    results = []
+    async with httpx.AsyncClient() as client:
+        for i, (cat, q) in enumerate(plan, 1):
+            r = await chat(client, q, token)
+            r["cat"], r["q"] = cat, q
+            results.append(r)
+            if i % 20 == 0:
+                print(f"  顺序进度 {i}/{n}（TTFT 均值 "
+                      f"{statistics.mean(x['ttft'] for x in results if not x['error']):.2f}s）")
+    return results
+
+
+async def run_concurrent(n: int, token: str) -> list[dict]:
+    plan = [CASES[i % len(CASES)] for i in range(n)]
+    sem = asyncio.Semaphore(CONCURRENCY)
+
+    async def worker(cat: str, q: str, client: httpx.AsyncClient) -> dict:
+        async with sem:
+            r = await chat(client, q, token)
+            r["cat"], r["q"] = cat, q
+            return r
+
+    async with httpx.AsyncClient() as client:
+        t0 = time.perf_counter()
+        results = await asyncio.gather(*(worker(c, q, client) for c, q in plan))
+        wall = time.perf_counter() - t0
+    print(f"  并发组墙钟耗时 {wall:.1f}s（{n} 条 / 并发 {CONCURRENCY}）"
+          f"→ 吞吐 ≈ {n / wall:.2f} 条/秒")
+    return list(results)
+
+
 async def main():
+    n_seq = int(sys.argv[sys.argv.index("--seq") + 1]) if "--seq" in sys.argv else 100
+    n_conc = int(sys.argv[sys.argv.index("--conc") + 1]) if "--conc" in sys.argv else 100
+
     token = login_token()
-    print(f"登录 OK，token 前 16 位: {token[:16]}...")
-    print(f"预热 {len(WARMUP)} 条（不计入统计）...")
+    print(f"登录 OK。预热 {len(WARMUP)} 条（不计入统计）...")
     async with httpx.AsyncClient() as client:
         for msg in WARMUP:
-            r = await chat(client, msg, token)
-            print(f"  预热: ttft={r['ttft']:.2f}s err={r['error'][:30] or '无'}")
+            await chat(client, msg, token)
+    print("预热完成。\n")
 
-        results = []
-        print(f"\n正式测量 {len(CASES)} 条（顺序发送，并发=1）：")
-        print(f"{'场景':<8}{'TTFT':>8}{'总时长':>8}{'字数':>6}  错误/问题")
-        for cat, q in CASES:
-            r = await chat(client, q, token)
-            results.append({"cat": cat, "q": q, **r})
-            flag = r["error"][:40] or "OK"
-            print(f"{cat:<8}{r['ttft']:>7.2f}s{r['total']:>7.2f}s{r['chars']:>6}  {flag}")
+    print(f"== 组 A：顺序发送 {n_seq} 条（并发=1，统计级 P95）==")
+    seq = await run_sequential(n_seq, token)
+    summarize(f"组A 顺序（并发=1）", seq)
 
-    print("\n========== 汇总 ==========")
-    for cat in ["rag", "tool", "reject"]:
-        rs = [r for r in results if r["cat"] == cat and r["error"] == ""]
-        if not rs:
-            print(f"{cat}: 无成功样本!")
-            continue
-        ttfts = [r["ttft"] for r in rs]
-        totals = [r["total"] for r in rs]
-        print(f"{cat}（n={len(rs)}）: TTFT P50={pct(ttfts,50):.2f}s P95={pct(ttfts,95):.2f}s | "
-              f"总时长 P50={pct(totals,50):.2f}s P95={pct(totals,95):.2f}s | "
-              f"TTFT均值={statistics.mean(ttfts):.2f}s")
-
-    ok = [r for r in results if r["error"] == ""]
-    ttfts = [r["ttft"] for r in ok]
-    totals = [r["total"] for r in ok]
-    print(f"\n全部成功样本（n={len(ok)}/{len(CASES)}）:")
-    print(f"  TTFT   P50={pct(ttfts,50):.2f}s  P95={pct(ttfts,95):.2f}s  均值={statistics.mean(ttfts):.2f}s")
-    print(f"  总时长 P50={pct(totals,50):.2f}s  P95={pct(totals,95):.2f}s  均值={statistics.mean(totals):.2f}s")
-    fails = [r for r in results if r["error"] != ""]
-    if fails:
-        print(f"  失败 {len(fails)} 条:")
-        for r in fails:
-            print(f"    [{r['cat']}] {r['q'][:20]} -> {r['error'][:60]}")
+    print(f"\n== 组 B：并发 {CONCURRENCY} 发送 {n_conc} 条（对齐 batch_eval 压测条件）==")
+    conc = await run_concurrent(n_conc, token)
+    summarize(f"组B 并发={CONCURRENCY}", conc)
 
 
 if __name__ == "__main__":
