@@ -258,19 +258,47 @@ _SPECIAL_SPLITTERS = {
 _BLOCK_SPLIT_EXTS = {".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".md"}
 _BLOCK_MAX = 450  # 超过此长度的块（叙述长段）内部再做 200/50 滑窗
 
+# 标题并入：docx 里"小标题"与正文被空行隔开，若让标题独立成片，
+# 27~45 字的标题 embedding 信息量近乎为零（白占 top_k 名额）。
+# 只在 docx 启用：xlsx 的行、pptx 的页本身就是自包含语义单元，
+# 合并会破坏"行即事实 / 页即单元"的已验证设计（切片教训见实现记录）。
+_MERGE_HEADING_EXTS = {".docx"}
+_HEADING_MAX = 50  # 短于 50 字的块视为标题候选
 
-def _split_by_block(text: str) -> list[tuple[str, str]]:
-    """按空行分隔的逻辑块切：块 ≤450 字独立成片，超长块内滑窗。"""
+
+def _split_by_block(text: str, merge_heading: bool = False) -> list[tuple[str, str]]:
+    """按空行分隔的逻辑块切：块 ≤450 字独立成片，超长块内滑窗。
+
+    merge_heading=True（docx）：把连续的"标题候选块"（<50 字）并入紧随其后的正文块，
+    并以标题作为 section 名——消除标题孤儿片，同时让 [文件名·section] 前缀有语义。
+    """
+    blocks = [b.strip() for b in text.split("\n\n") if b.strip()]
+
+    if merge_heading:
+        merged, buf = [], []
+        for b in blocks:
+            if len(b) < _HEADING_MAX:
+                buf.append(b)  # 攒标题（可能连续多个）
+                continue
+            merged.append("\n".join(buf + [b]) if buf else b)
+            buf = []
+        if buf:  # 结尾残留的标题：并入上一块
+            if merged:
+                merged[-1] = merged[-1] + "\n" + "\n".join(buf)
+            else:
+                merged = buf
+        blocks = merged
+
     chunks = []
-    for i, block in enumerate(text.split("\n\n"), 1):
-        block = block.strip()
-        if not block:
-            continue
+    for i, block in enumerate(blocks, 1):
+        head = block.split("\n")[0]
+        # 合并后的块（首行是标题）用标题当 section；单行块沿用 块N
+        title = head[:30] if merge_heading and head != block else f"块{i}"
         if len(block) <= _BLOCK_MAX:
-            chunks.append((block, f"块{i}"))
+            chunks.append((block, title))
         else:
             for j, sub in enumerate(_split_by_char(block), 1):
-                chunks.append((sub, f"块{i}-{j}"))
+                chunks.append((sub, f"{title}-{j}"))
     return chunks
 
 
@@ -282,7 +310,7 @@ def split_documents() -> tuple[list[str], list[dict]]:
         if filename in _SPECIAL_SPLITTERS:
             paired = _SPECIAL_SPLITTERS[filename](content)
         elif ext in _BLOCK_SPLIT_EXTS:
-            paired = _split_by_block(content)
+            paired = _split_by_block(content, merge_heading=ext in _MERGE_HEADING_EXTS)
         else:  # 叙述文本：txt / pdf
             paired = [(c, f"段{i + 1}") for i, c in enumerate(_split_by_char(content))]
         for chunk, title in paired:
