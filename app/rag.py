@@ -99,17 +99,31 @@ def _extract_pptx(path: Path) -> str:
 
 
 def _extract_xlsx(path: Path) -> str:
-    """Excel：每个 sheet 一个表头块，每个数据行独立成块（行即语义单元）。"""
+    """Excel：每个 sheet 的「表名 + 表头」随**每一行数据**一起成块。
+
+    行即语义单元（一个食堂一行），但一行脱离表头就读不懂（"6:30-13:30" 是什么？），
+    所以每行都带上前缀——与 md 表超长时"每片复制表头"是同一条原则。
+    代价：每片多 ~40 字前缀，换来每片自包含（原先表名/表头是两个孤儿片）。
+    """
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True, data_only=True)
     blocks = []
     for ws in wb.worksheets:
-        blocks.append(f"【表格：{ws.title}】")
+        rows = []
         for row in ws.iter_rows(values_only=True):
             vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
             if vals:
-                blocks.append(" | ".join(vals))
-    return "\n\n".join(blocks)  # 每行独立成块
+                rows.append(" | ".join(vals))
+        if not rows:
+            continue
+        title = f"【表格：{ws.title}】"
+        header, body = rows[0], rows[1:]  # 首行约定为表头
+        if body:
+            for r in body:
+                blocks.append(f"{title}\n{header}\n{r}")
+        else:  # 只有表头没有数据的 sheet：整块保留
+            blocks.append(f"{title}\n{header}")
+    return "\n\n".join(blocks)
 
 
 def _extract_image(path: Path) -> str:
