@@ -14,6 +14,7 @@
 """
 import asyncio
 import json
+import os
 import statistics
 import sys
 import time
@@ -23,6 +24,9 @@ import httpx
 
 AI_URL = "http://127.0.0.1:8001/ai/chat"
 LOGIN_URL = "http://127.0.0.1:8080/user/user/login/phone"
+
+# 评测用测试账号（默认是运营商测试号段，可用 EVAL_PHONE 覆盖）
+EVAL_PHONE = os.getenv("EVAL_PHONE", "13800138000")
 CONCURRENCY = 5
 
 WARMUP = ["你好", "有什么好吃的"]
@@ -61,7 +65,7 @@ CASES = [
 
 
 def login_token() -> str:
-    r = httpx.post(LOGIN_URL, json={"phone": "13800138000"}, timeout=10)
+    r = httpx.post(LOGIN_URL, json={"phone": EVAL_PHONE}, timeout=10)
     return r.json()["data"]["token"]
 
 

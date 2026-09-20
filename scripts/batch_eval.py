@@ -9,6 +9,7 @@
 """
 import asyncio
 import json
+import os
 import re
 import time
 
@@ -19,12 +20,15 @@ LOGIN_URL = "http://127.0.0.1:8080/user/user/login/phone"
 CONCURRENCY = 5
 MAX_T = 60
 
+# 评测用测试账号（默认是运营商测试号段，可用 EVAL_PHONE 覆盖）
+EVAL_PHONE = os.getenv("EVAL_PHONE", "13800138000")
+
 REJECT_WORDS = ["没有", "无法", "超出", "不提供", "不清楚", "抱歉", "不在", "范围", "不能", "不好意思", "帮助不了"]
 INFO_WORDS = ["菜", "元", "套餐", "食堂", "¥"]
 
 
 def login_token() -> str:
-    r = httpx.post(LOGIN_URL, json={"phone": "13800138000"}, timeout=10)
+    r = httpx.post(LOGIN_URL, json={"phone": EVAL_PHONE}, timeout=10)
     return r.json()["data"]["token"]
 
 
