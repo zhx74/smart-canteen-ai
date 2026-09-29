@@ -10,6 +10,8 @@ from pathlib import Path
 
 import logging
 
+import httpx
+
 from app import config
 
 log = logging.getLogger("smart-canteen-ai")
@@ -45,7 +47,9 @@ def _get_embeddings():
             model=config.EMBEDDING_MODEL,
             api_key=config.DASHSCOPE_API_KEY,
             base_url=config.EMBEDDING_BASE_URL,
-            timeout=config.EMBEDDING_TIMEOUT,  # 默认 10s（原 SDK 默认 300s）
+            # 分项设：read 走 config（默认 10s），connect 收回 3s。单值 10 会把
+            # connect 一起拉到 10s —— DNS/建连挂起时白等满额。与工具层（connect=3）同口径。
+            timeout=httpx.Timeout(config.EMBEDDING_TIMEOUT, connect=3),
             max_retries=1,  # 与 LLM 层同口径：超时不放大
             # 必须关掉：开启时 langchain 会把文本 tokenize 成 token 数组发给服务端，
             # DashScope 兼容模式不认（实测 400: contents is neither str nor list of str）
