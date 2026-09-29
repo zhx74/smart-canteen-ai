@@ -46,7 +46,10 @@ def main():
     print("\n===== 成绩单 =====")
     total_pass = 0
     for cat, s in stats.items():
-        print(f"  {cat}: {s['pass']}/{s['total']}")
+        note = ""
+        if cat == "域外拒绝" and s["pass"] < s["total"]:
+            note = "   ← 语义相邻域外题：检索层不保证为空，由 LLM 层兜底（见 regression_set.py 的职责边界）"
+        print(f"  {cat}: {s['pass']}/{s['total']}{note}")
         total_pass += s["pass"]
     print(f"  总计: {total_pass}/{len(REGRESSION_SET)}")
 
