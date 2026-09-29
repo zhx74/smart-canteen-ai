@@ -30,16 +30,29 @@ _client = None
 
 
 def _get_embeddings():
-    """DashScope embedding（text-embedding-v3，1024 维）。
+    """DashScope embedding（text-embedding-v3，1024 维），走 OpenAI 兼容模式。
 
     DeepSeek 没有 embedding 服务，所以这一环走 DashScope（key 在 .env 现成）。
+    用兼容模式而非 langchain_community 的 DashScopeEmbeddings：后者是 pydantic
+    extra="forbid"，传不进 timeout，且 max_retries 默认 5，而 dashscope SDK 默认
+    request_timeout=300s —— 挂起上界不可控。兼容模式能直接配 timeout / max_retries。
     """
     global _embeddings
     if _embeddings is None:
-        from langchain_community.embeddings import DashScopeEmbeddings
-        _embeddings = DashScopeEmbeddings(
+        from langchain_openai import OpenAIEmbeddings
+
+        _embeddings = OpenAIEmbeddings(
             model=config.EMBEDDING_MODEL,
-            dashscope_api_key=config.DASHSCOPE_API_KEY,
+            api_key=config.DASHSCOPE_API_KEY,
+            base_url=config.EMBEDDING_BASE_URL,
+            timeout=config.EMBEDDING_TIMEOUT,  # 默认 10s（原 SDK 默认 300s）
+            max_retries=1,  # 与 LLM 层同口径：超时不放大
+            # 必须关掉：开启时 langchain 会把文本 tokenize 成 token 数组发给服务端，
+            # DashScope 兼容模式不认（实测 400: contents is neither str nor list of str）
+            check_embedding_ctx_length=False,
+            # 必须显式设：默认 chunk_size=1000，而 DashScope 兼容模式单批上限 10，
+            # 超了直接 400（batch size is invalid）。只影响 embed_documents（建库）。
+            chunk_size=config.EMBEDDING_BATCH_SIZE,
         )
     return _embeddings
 
@@ -347,6 +360,11 @@ def split_chunks(text: str, chunk_size: int = 200, overlap: int = 50) -> list[st
 # 建库与检索
 # ---------------------------------------------------------------------------
 
+def has_index() -> bool:
+    """向量库是否已建（启动预热判断 / 健康检查用）。"""
+    return _get_client().has_collection(config.MILVUS_COLLECTION)
+
+
 def build_index() -> int:
     """语料 -> embedding -> 写入 Milvus collection。:return: 切片数"""
     texts, metadatas = split_documents()
@@ -366,8 +384,9 @@ def build_index() -> int:
     )
 
     embeddings = _get_embeddings()
-    # 分批插入，避免一次性 embedding 过多触发限流
-    BATCH = 25
+    # 分批插入：与 embedding 单批上限同源（config.EMBEDDING_BATCH_SIZE=10），
+    # 再叠加一层是为了控制单次 insert 的数据量、避免 Milvus 侧一次吃太多
+    BATCH = config.EMBEDDING_BATCH_SIZE
     for start in range(0, len(texts), BATCH):
         batch_texts = texts[start:start + BATCH]
         batch_meta = metadatas[start:start + BATCH]
@@ -392,10 +411,13 @@ def _search(query: str, top_k: int = TOP_K) -> list[dict]:
 
     client = _get_client()
     if not client.has_collection(config.MILVUS_COLLECTION):
-        # 未建库：懒加载自动建（首次会调 embedding）
-        n = build_index()
-        print(f"[rag] 首次建库完成，共 {n} 个切片")
-        client = _get_client()
+        # 不在请求路径上建库：建库要 embed 全库（当前 136 片 ≈ 6 批 + 一次识图，十几秒），
+        # 会把单个 SSE 请求的超时预算直接撑爆。建库改由两处触发：
+        # ① 服务启动预热（main.lifespan）② 手动 uv run python scripts/build_kb.py
+        raise RuntimeError(
+            f"知识库未建库（collection={config.MILVUS_COLLECTION}），"
+            "请先运行 scripts/build_kb.py"
+        )
 
     qvec = _get_embeddings().embed_query(query)
     # 检索前确保 collection 已加载到内存（Milvus 要求 load 后才能 search）

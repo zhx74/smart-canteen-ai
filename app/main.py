@@ -15,6 +15,7 @@ from langgraph.errors import GraphRecursionError
 
 from app import config
 from app import memory
+from app import rag
 from app.agent import create_canteen_agent
 from app.schemas import ChatRequest
 from app.tools import user_token
@@ -38,11 +39,22 @@ _checkpointer = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """服务生命周期：启动建 PG 连接与 checkpoint 表，关闭时释放。"""
+    """服务生命周期：启动建 PG 连接与 checkpoint 表、预热向量库，关闭时释放。"""
     global _checkpointer
     async with AsyncPostgresSaver.from_conn_string(config.PG_DSN) as saver:
         await saver.setup()  # 首次运行自动建表（checkpoints 等 4 张）
         memory.init_db()     # 建长期记忆表 user_facts
+
+        # 向量库预热：把"首次建库"从请求路径挪到启动阶段。
+        # 必须先判 has_index()——build_index() 是无条件 drop + create，
+        # 不判的话每次重启都会重新 embed 全部切片（白烧 token、启动多等十几秒）。
+        if not rag.has_index():
+            log.info("[rag] 未检测到向量库，启动预热建库…")
+            n = await asyncio.to_thread(rag.build_index)  # 同步阻塞函数，丢线程池
+            log.info("[rag] 预热完成，%s 个切片", n)
+        else:
+            log.info("[rag] 向量库已就绪，跳过预热")
+
         _checkpointer = saver
         yield
     _checkpointer = None
@@ -74,22 +86,24 @@ async def event_stream(message: str, session_id: str, user_id: str):
     报文格式（与前端约定）：
         data: {"content": "..."}   文本片段（LLM 生成的增量 token）
         data: {"tool": "..."}      工具调用状态帧（前端可显示"正在查询..."）
-        data: {"done": true}       结束标志
+        data: {"done": true}       结束标志（**任何路径都会发，包括 error 之后**）
         data: {"error": "..."}     异常兜底
     """
-    agent = create_canteen_agent(
-        user_id=user_id, query=message, checkpointer=_checkpointer
-    )
-    # thread_id = session_id：checkpointer 按它隔离会话，重进会话历史还在
-    # recursion_limit：ReAct 循环熔断（见 config.RECURSION_LIMIT）
-    run_config = {
-        "configurable": {"thread_id": session_id},
-        "recursion_limit": config.RECURSION_LIMIT,
-    }
-    inputs = {"messages": [{"role": "user", "content": message}]}
-
     full_answer = ""
     try:
+        # Agent 创建也放进 try：init_chat_model 在 key 失效 / 模型名写错时会直接抛，
+        # 这也属于"LLM 挂了"，必须走降级分支回一帧提示，而不是让 StreamingResponse 裸奔 500。
+        agent = create_canteen_agent(
+            user_id=user_id, query=message, checkpointer=_checkpointer
+        )
+        # thread_id = session_id：checkpointer 按它隔离会话，重进会话历史还在
+        # recursion_limit：ReAct 循环熔断（见 config.RECURSION_LIMIT）
+        run_config = {
+            "configurable": {"thread_id": session_id},
+            "recursion_limit": config.RECURSION_LIMIT,
+        }
+        inputs = {"messages": [{"role": "user", "content": message}]}
+
         log.info("[agent] 收到消息(session=%s): %s", session_id, message)
         async for event in agent.astream_events(inputs, config=run_config, version="v2"):
             kind = event["event"]
@@ -137,9 +151,12 @@ async def event_stream(message: str, session_id: str, user_id: str):
         )
         yield f"data: {data}\n\n"
         yield 'data: {"done": true}\n\n'
-    except Exception as e:
-        data = json.dumps({"error": f"AI 服务暂时不可用：{e}"}, ensure_ascii=False)
-        yield f"data: {data}\n\n"
+    except Exception:
+        # 固定文案给用户：原始异常里可能带模型名 / URL / key 片段，只进日志不外递。
+        # 任何路径都必须以 done 收尾（前端靠它结束 loading），error 分支也不例外。
+        log.exception("[agent] 服务异常")
+        yield 'data: {"error": "AI 服务暂时不可用，请稍后再试。"}\n\n'
+        yield 'data: {"done": true}\n\n'
 
 
 @app.post("/ai/chat")

@@ -12,9 +12,27 @@ DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "deepseek-chat")
 LLM_BASE_URL: str = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
 
-# ---- Embedding（RAG 用，仍走 DashScope） ----
+# ---- Embedding（RAG 用，走 DashScope 的 OpenAI 兼容模式） ----
+# 为什么不用 langchain_community 的 DashScopeEmbeddings：它是 pydantic extra="forbid"，
+# 传不进 timeout；其 max_retries 默认 5，而 dashscope SDK 默认 request_timeout=300s，
+# 一旦限流/挂起就是"5 分钟 × 6 次"级别的挂起，且没有可配的上界。
+# 兼容模式能直接传 timeout/max_retries，且实测与原生 embedding 余弦相似度 = 1.00000（1024 维），
+# 不改变检索语义（详见 D:\秋招准备\ 实施记录）。
 DASHSCOPE_API_KEY: str = os.getenv("DASHSCOPE_API_KEY", "")
 EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "text-embedding-v3")
+EMBEDDING_BASE_URL: str = os.getenv(
+    "EMBEDDING_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+)
+# embedding 调用超时（秒）。一次 embed_query 正常 200~500ms，10s 是 20~50 倍余量；
+# 与工具调 Java 的 httpx timeout=10 同档，比 LLM 的 30s 窄——离调用越近给的时间越短。
+EMBEDDING_TIMEOUT: int = int(os.getenv("EMBEDDING_TIMEOUT", "10"))
+
+# DashScope 兼容模式 embedding 的单批硬上限：一次请求最多 10 条，超了直接 400
+# （InvalidParameter: batch size is invalid, it should not be larger than 10）
+# langchain-openai 的 OpenAIEmbeddings.chunk_size 默认 1000，必须显式压到 10，
+# 否则建库时第一批就 400 —— 注意 embed_query（检索）是单条，不受影响，
+# 所以这个坑只在 build_index 暴露。
+EMBEDDING_BATCH_SIZE: int = 10
 
 # Java 后端地址
 JAVA_API_BASE: str = os.getenv("JAVA_API_BASE", "http://localhost:8080")

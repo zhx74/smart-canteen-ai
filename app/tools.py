@@ -3,6 +3,7 @@
 鉴权约定：前端请求头里的用户 JWT 由 FastAPI 透传到工具，
 Java 拦截器从 token 解出 userId（BaseContext），订单归属校验全部在 Java 侧完成。
 """
+import asyncio
 import contextvars
 import logging
 
@@ -33,7 +34,11 @@ async def call_java(path: str) -> dict:
     :return: Java 返回的 JSON（Result 结构：code/msg/data）
     :raises httpx.HTTPError: 连接失败、超时等网络异常（由各工具自行降级）
     """
-    async with httpx.AsyncClient(base_url=config.JAVA_API_BASE, timeout=10) as client:
+    # 分项设超时：read 给 10s（Java 是内网同步接口，正常毫秒级，10s 已是几十倍余量），
+    # connect 收到 3s —— 传单个数字会让四项全等于该值，Java 没起时"连接被拒"要白等 10s。
+    async with httpx.AsyncClient(
+        base_url=config.JAVA_API_BASE, timeout=httpx.Timeout(10, connect=3)
+    ) as client:
         # 用户端 JWT 的请求头名是 "authentication"（"token" 是管理端专用，别搞混）
         resp = await client.get(path, headers={"authentication": user_token.get()})
         resp.raise_for_status()
@@ -112,7 +117,9 @@ async def get_order_status(order_id: int) -> str:
     # Java 的 Result 包装：code==1 成功，code==0 业务失败（msg 里是原因）
     if result.get("code") != 1:
         # 典型场景：订单不存在 / 不是当前用户的订单（Java 从 JWT 解 userId 校验归属）
-        return f"查询失败：{result.get('msg') or '订单不存在或无权查看'}"
+        # 不再套"查询失败："前缀：call_java_safe 的降级文案（"订单查询服务暂时不可用，请稍后再试"）
+        # 与 Java 的 msg 本身都是完整句子，再套前缀会叠成"查询失败：订单查询服务暂时不可用…"
+        return result.get("msg") or "订单不存在或无权查看"
 
     order = result.get("data") or {}
     status_map = {
@@ -145,10 +152,13 @@ async def search_knowledge(query: str) -> str:
     注意：查询的是静态知识库；实时的在售菜品和订单请用 search_dishes/get_order_status。"""
 
     try:
-        rich = rag.search_rich(query)
-    except Exception:
-        # embedding 接口挂了等情况：降级而不是让 agent 崩
-        log.warning("[rag] 检索异常（降级返回）: %s", query[:30])
+        # 检索链是同步阻塞的（embedding 走外部网络 + Milvus 本地检索），在 async 函数里
+        # 直接调会阻塞事件循环、把同进程其它请求一起卡住，所以丢线程池执行。
+        rich = await asyncio.to_thread(rag.search_rich, query)
+    except Exception as e:
+        # 降级而不是让 agent 崩：原因写进日志（含"未建库"这类可预期状态），
+        # 只把面向用户的文案交回模型去转述，不把内部细节递给用户。
+        log.warning("[rag] 检索异常（降级返回）: %s | %s", query[:30], e)
         return "知识库服务暂时不可用，请稍后再试。"
 
     if not rich:

@@ -1,4 +1,5 @@
 """AI Agent：create_agent + 系统提示词 + 工具 + 双层记忆 + 上下文压缩。"""
+import httpx
 from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
 from langchain.agents.middleware import SummarizationMiddleware
@@ -55,7 +56,11 @@ def _build_llm():
         api_key=config.DEEPSEEK_API_KEY,
         base_url=config.LLM_BASE_URL,
         temperature=0.7,
-        timeout=30,      # LLM 调用超时熔断：DeepSeek 挂起时 30s 必断（openai 客户端默认 600s）
+        # 分项设而不是传单个数字：单数字会让 connect/read/write/pool 四项全等于该值，
+        # 而 openai 默认 connect 只有 5s —— 被抬到 30s 后，"连接挂起 / TLS 卡住"
+        # 这类故障要白等 30s（叠一次重试约 60s）。
+        # read 仍是 30s：那是"等模型吐 token"，必须给宽（DeepSeek 挂起时 30s 必断）。
+        timeout=httpx.Timeout(30, connect=5),
         max_retries=1,   # 超时不放大：最多重试 1 次，单请求最长 ~60s 而非 3 倍叠加
     )
 
