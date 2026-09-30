@@ -48,8 +48,10 @@ async def lifespan(app: FastAPI):
         # 向量库预热：把"首次建库"从请求路径挪到启动阶段。
         # 必须先判 has_index()——build_index() 是无条件 drop + create，
         # 不判的话每次重启都会重新 embed 全部切片（白烧 token、启动多等十几秒）。
+        # has_index() 还要求"建库完成标记"在位，所以建库中途失败留下的
+        # 残骸（collection 在、数据缺）会被判为未就绪 → 这里重建。
         if not rag.has_index():
-            log.info("[rag] 未检测到向量库，启动预热建库…")
+            log.info("[rag] 未检测到完整向量库，启动预热建库…")
             n = await asyncio.to_thread(rag.build_index)  # 同步阻塞函数，丢线程池
             log.info("[rag] 预热完成，%s 个切片", n)
         else:

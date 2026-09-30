@@ -26,6 +26,7 @@ def main():
 
     n = rag.build_index()
     print(f"向量库构建完成，{n} 个切片已写入 Milvus（storage/milvus.db）")
+    print("已落建库完成标记（storage/milvus.db.ready.json）—— 下次启动会跳过预热")
 
 
 if __name__ == "__main__":

@@ -6,8 +6,10 @@
 - top_k=5，相似度阈值定稿为 0.55（实测依据见下方 SIMILARITY_THRESHOLD 注释）
 - 向量库用 Milvus（Lite 嵌入式模式，无需 Docker；切换 standalone 只改 URI）
 """
+from datetime import datetime
 from pathlib import Path
 
+import json
 import logging
 
 import httpx
@@ -365,8 +367,17 @@ def split_chunks(text: str, chunk_size: int = 200, overlap: int = 50) -> list[st
 # ---------------------------------------------------------------------------
 
 def has_index() -> bool:
-    """向量库是否已建（启动预热判断 / 健康检查用）。"""
-    return _get_client().has_collection(config.MILVUS_COLLECTION)
+    """向量库是否已**完整**建好（启动预热判断用）。
+
+    为什么不只看 collection 存在：build_index() 是「先 create_collection 再逐批
+    insert」，collection 元数据建库一开始就落盘，所以任一批抛错（embedding 超时/
+    限流）或进程被强杀，都会留下"collection 在、数据缺"的残骸。只看 collection
+    存在 → 误判成已建库 → 跳过预热 → 静默用残缺索引回答（召回少一半且不报错）。
+    所以以 build_index() 收尾才写的完成标记为准。
+    """
+    if not _get_client().has_collection(config.MILVUS_COLLECTION):
+        return False
+    return config.MILVUS_READY_MARKER.exists()
 
 
 def build_index() -> int:
@@ -377,6 +388,11 @@ def build_index() -> int:
 
     client = _get_client()
     dim = _embedding_dim()
+
+    # 动旧索引之前先把完成标记删掉：这样中途抛错 / 进程被强杀，都不会留下
+    # "collection 在、标记也在"的假象。位置放在这里（而不是函数开头）是为了
+    # 让 _embedding_dim() 失败时旧索引连同标记一起原样保留 —— 能回滚就回滚。
+    config.MILVUS_READY_MARKER.unlink(missing_ok=True)
 
     # 重建：先删旧 collection 再建（语料更新后重跑本脚本即可）
     if client.has_collection(config.MILVUS_COLLECTION):
@@ -406,6 +422,21 @@ def build_index() -> int:
             for i in range(len(batch_texts))
         ]
         client.insert(config.MILVUS_COLLECTION, data=data)
+
+    # 全部批次插完才落完成标记 —— has_index() 认的就是它。
+    # 内容带上片数与时间，是为了事后能核对"这份索引是哪次建的、建了多少片"。
+    config.MILVUS_READY_MARKER.write_text(
+        json.dumps(
+            {
+                "collection": config.MILVUS_COLLECTION,
+                "slices": len(texts),
+                "built_at": datetime.now().isoformat(timespec="seconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
     return len(texts)
 
 
@@ -415,8 +446,8 @@ def _search(query: str, top_k: int = TOP_K) -> list[dict]:
 
     client = _get_client()
     if not client.has_collection(config.MILVUS_COLLECTION):
-        # 不在请求路径上建库：建库要 embed 全库（当前 136 片 ≈ 6 批 + 一次识图，十几秒），
-        # 会把单个 SSE 请求的超时预算直接撑爆。建库改由两处触发：
+        # 不在请求路径上建库：建库要 embed 全库（当前 136 片 = 14 批 embedding 请求
+        # + 一次识图，实测约 18s），会把单个 SSE 请求的超时预算直接撑爆。建库改由两处触发：
         # ① 服务启动预热（main.lifespan）② 手动 uv run python scripts/build_kb.py
         raise RuntimeError(
             f"知识库未建库（collection={config.MILVUS_COLLECTION}），"

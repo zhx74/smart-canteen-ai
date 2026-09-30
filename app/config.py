@@ -55,6 +55,14 @@ STORAGE_DIR: Path = BASE_DIR / "storage"
 MILVUS_URI: str = os.getenv("AI_MILVUS_URI", str(STORAGE_DIR / "milvus.db"))
 MILVUS_COLLECTION: str = os.getenv("AI_MILVUS_COLLECTION", "canteen_knowledge")
 
+# 建库完成标记：build_index() 把全部批次插完才写，has_index() 以它为准。
+# 为什么需要它——build_index() 是「先 create_collection 再逐批 insert」，
+# collection 元数据在建库一开始就落盘，所以中途抛错或进程被强杀都会留下
+# "collection 在、数据缺"的残骸；只看 collection 存在就会误判成已建库、
+# 跳过预热，然后静默用残缺索引回答（召回直接少一半且不报错）。
+# 放在 milvus.db 旁边：删 storage/ 会连它一起删掉，语义一致。
+MILVUS_READY_MARKER: Path = Path(MILVUS_URI + ".ready.json")
+
 # ReAct 循环熔断：LangGraph 图执行步数上限（1 轮工具调用消耗 2 步 + 最终回答 1 步）
 # 15 步 = 最多 7 轮工具调用；正常客服请求实测消耗 3~5 步，余量 3 倍且成本上界收紧
 RECURSION_LIMIT: int = int(os.getenv("RECURSION_LIMIT", "15"))
