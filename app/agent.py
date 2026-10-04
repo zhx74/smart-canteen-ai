@@ -1,15 +1,20 @@
 """AI Agent：create_agent + 系统提示词 + 工具 + 双层记忆 + 上下文压缩。"""
+import logging
+
 import httpx
 from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     SummarizationMiddleware,
     ToolCallLimitMiddleware,
+    ToolErrorMiddleware,
 )
 
 from app import config
 from app import memory
 from app.tools import search_dishes, get_order_status, search_knowledge
+
+log = logging.getLogger("smart-canteen-ai")  # 复用 main.py 配的 handler（同进程共享）
 
 SYSTEM_PROMPT = """你是"智慧食堂"平台的 AI 客服助手，服务于校园食堂的点餐与咨询场景。
 
@@ -68,6 +73,23 @@ def _build_llm():
     )
 
 
+def _on_tool_error(exc: Exception, request) -> str:
+    """工具「执行期」异常 → 给模型一句可转述的话（而不是让异常冒到最外层）。
+
+    为什么需要它 —— ToolNode 只把**参数校验**错误转成 error ToolMessage；
+    工具**执行期**抛的异常会直接冒到 graph 之外，最后被 main.py 的
+    `except Exception` 接住 ⇒ 用户看到最模糊的「AI 服务暂时不可用」。
+    而这类异常是**真实存在**的：`call_java_safe` 只覆盖 HTTP 那条路径，
+    工具函数体里其余代码（字段拼装、字符串处理）并没有兜底。
+    （实测：写一个必然抛异常的 @tool 跑一遍，异常确实冒到调用方。）
+
+    安全：返回**固定文案**，不要返回 `str(exc)` —— 原始异常消息可能带
+    内部细节（URL / key 片段 / 模型名），只进日志、不外递给模型与用户。
+    """
+    log.exception("[tool] %s 执行异常", request.tool_call["name"])
+    return "这个查询暂时失败了，请稍后再试或换个问法。"
+
+
 def create_canteen_agent(user_id: str = "", query: str = "", checkpointer=None):
     """创建智慧食堂 AI 客服 agent。
 
@@ -104,23 +126,24 @@ def create_canteen_agent(user_id: str = "", query: str = "", checkpointer=None):
                 keep=("messages", 20),     # 保留最近 20 条原文
                 summary_prompt=SUMMARY_PROMPT,  # 中文摘要提示词
             ),
+            # ---- 工具执行期异常兜底 ----
+            # 放最前（离 tools 最近的一层）：工具执行抛异常时，先转成给模型看的
+            # 错误消息，不让它冒到 graph 外面降级成"AI 服务暂时不可用"。
+            ToolErrorMiddleware(_on_tool_error),
             # ---- 乱调用兜底：单次请求的工具调用次数上限 ----
             # 正常客服请求实测消耗 1~3 次；但**多意图问题**（"有什么辣的 + 有没有套餐
             # + 我订单到哪了"）可能到 4~5 次 —— 所以限额定在 6，留一格余量，
             # 避免误伤正常的多意图请求（宁可少拦一点，也不要给出不完整的回答）。
-            # 为什么不靠 RECURSION_LIMIT=15：那是「图执行步数」上限（≈7 轮工具调用），
-            # 要等步数耗尽才熔断，用户看到的是统一的"这个问题有点复杂"；
-            # 这里更早拦，且 exit_behavior="continue" 会给模型一条明确的错误消息
-            # （不是抛异常），模型能据此自己收尾说人话。
-            # 不设 thread_limit：会话是长生命周期的，跨 run 累计会误伤正常长会话。
             #
-            # 【为什么没加 ToolErrorMiddleware】查过它的源码 docstring：
-            #   ① 它只处理"工具**执行**时抛出的异常"；而「参数绑定/校验错误」是
-            #      由 ToolNode 在上游就转成 error ToolMessage 的，根本不到它手里
-            #      —— 即"漏传/传错参数"这场景框架已默认覆盖，不需要额外中间件；
-            #   ② 它必须手写 on_error/aon_error 回调（无参构造会直接 ValueError）；
-            #   ③ 本项目工具经 call_java_safe 保证「永不抛异常」，它更无事可做。
-            #   ⇒ 三重理由都指向"多余"，故不加。
+            # 计数发生在 after_model（模型输出后、工具执行前）⇒ **参数错的调用也计数**，
+            # 所以"模型反复传错参数"这种死循环同样会在 6 次收敛（已实测）。
+            #
+            # 与 RECURSION_LIMIT 的分工（两者是不同维度，别混）：
+            #   run_limit      = **工具调用次数**（意图层：模型"想调几次"）
+            #   RECURSION_LIMIT = **图执行步数**（一轮工具调用 = 4 个图节点）
+            # 本项是**主防线**（拦下后给模型明确错误、它能友好收尾）；
+            # RECURSION_LIMIT 是**止损线**（只在模型被拦后仍反复尝试时才触发）。
+            # 不设 thread_limit：会话是长生命周期的，跨 run 累计会误伤正常长会话。
             ToolCallLimitMiddleware(run_limit=6, exit_behavior="continue"),
         ],
     )
