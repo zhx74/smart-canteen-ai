@@ -2,7 +2,10 @@
 import httpx
 from langchain.chat_models import init_chat_model
 from langchain.agents import create_agent
-from langchain.agents.middleware import SummarizationMiddleware
+from langchain.agents.middleware import (
+    SummarizationMiddleware,
+    ToolCallLimitMiddleware,
+)
 
 from app import config
 from app import memory
@@ -100,6 +103,24 @@ def create_canteen_agent(user_id: str = "", query: str = "", checkpointer=None):
                 trigger=("messages", 20),  # 超过 20 条消息触发总结
                 keep=("messages", 20),     # 保留最近 20 条原文
                 summary_prompt=SUMMARY_PROMPT,  # 中文摘要提示词
-            )
+            ),
+            # ---- 乱调用兜底：单次请求的工具调用次数上限 ----
+            # 正常客服请求实测消耗 1~3 次；但**多意图问题**（"有什么辣的 + 有没有套餐
+            # + 我订单到哪了"）可能到 4~5 次 —— 所以限额定在 6，留一格余量，
+            # 避免误伤正常的多意图请求（宁可少拦一点，也不要给出不完整的回答）。
+            # 为什么不靠 RECURSION_LIMIT=15：那是「图执行步数」上限（≈7 轮工具调用），
+            # 要等步数耗尽才熔断，用户看到的是统一的"这个问题有点复杂"；
+            # 这里更早拦，且 exit_behavior="continue" 会给模型一条明确的错误消息
+            # （不是抛异常），模型能据此自己收尾说人话。
+            # 不设 thread_limit：会话是长生命周期的，跨 run 累计会误伤正常长会话。
+            #
+            # 【为什么没加 ToolErrorMiddleware】查过它的源码 docstring：
+            #   ① 它只处理"工具**执行**时抛出的异常"；而「参数绑定/校验错误」是
+            #      由 ToolNode 在上游就转成 error ToolMessage 的，根本不到它手里
+            #      —— 即"漏传/传错参数"这场景框架已默认覆盖，不需要额外中间件；
+            #   ② 它必须手写 on_error/aon_error 回调（无参构造会直接 ValueError）；
+            #   ③ 本项目工具经 call_java_safe 保证「永不抛异常」，它更无事可做。
+            #   ⇒ 三重理由都指向"多余"，故不加。
+            ToolCallLimitMiddleware(run_limit=6, exit_behavior="continue"),
         ],
     )
