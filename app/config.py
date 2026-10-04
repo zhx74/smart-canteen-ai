@@ -63,6 +63,13 @@ MILVUS_COLLECTION: str = os.getenv("AI_MILVUS_COLLECTION", "canteen_knowledge")
 # 放在 milvus.db 旁边：删 storage/ 会连它一起删掉，语义一致。
 MILVUS_READY_MARKER: Path = Path(MILVUS_URI + ".ready.json")
 
-# ReAct 循环熔断：LangGraph 图执行步数上限（1 轮工具调用消耗 2 步 + 最终回答 1 步）
-# 15 步 = 最多 7 轮工具调用；正常客服请求实测消耗 3~5 步，余量 3 倍且成本上界收紧
-RECURSION_LIMIT: int = int(os.getenv("RECURSION_LIMIT", "15"))
+# ReAct 循环熔断：LangGraph 图执行「步数」上限。
+# ⚠️ 一轮工具调用 = **4 步**，不是 2 步 —— 因为两个中间件各占一个图节点：
+#    SummarizationMiddleware.before_model → model → ToolCallLimitMiddleware.after_model → tools
+#    （用 agent.get_graph() 实测确认。早期按 2 步/轮估算，把能跑的轮数算多了一倍。）
+# 40 步 ≈ 8 轮工具调用。配 ToolCallLimitMiddleware(run_limit=6) 时，留足
+# 「6 次调用用满（约 27 步）+ 被拦后生成收尾回答」的余量。
+# 为什么不能再小：实测 rec=15/20/25 时，6 轮工具调用会**直接熔断**（用户看到的是
+# 「这个问题有点复杂」而不是正常回答）；rec=30 只能刚好跑完 6 轮、被拦后收尾就不够。
+# 注意它和 run_limit 是两个维度：这是「图步数」，run_limit 是「工具调用次数」。
+RECURSION_LIMIT: int = int(os.getenv("RECURSION_LIMIT", "40"))
