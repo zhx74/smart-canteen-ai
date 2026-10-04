@@ -139,7 +139,16 @@ async def get_order_status(order_id: int) -> str:
 
 
 class SearchKnowledgeInput(BaseModel):
+    # min_length=1：`str` 本身不禁止空串，而空 query 是一种**实际会发生**的输入
+    # —— 最常见的原因是「query 必填 + 模型不知道要查什么」：模型面对"必须给参数"
+    # 和"没内容可填"的两难时，**填个空串比判断"我不该调工具"容易**（填 "" 是服从
+    # schema，不调工具要做一次自我否定）。实测：去掉 min_length 时 query="" 会被
+    # pydantic 放行 → 工具真执行 → 空向量检索 → 只能靠工具兜底返回"没找到"。
+    # 加上后空串在 schema 层就被拦，由 ToolNode 包成 error ToolMessage 回喂模型自愈
+    # —— 与 order_id（必填字段缺失）的处理方式对齐，也与 ChatRequest.message 同款手法。
+    # 注意 keyword **不能**加：那个字段空 = 查全部，是合法语义。
     query: str = Field(
+        min_length=1,
         description="完整的自然语言查询。应包含食堂名或主题的完整描述，"
                     "例如'大西北食堂的泡馍价格'而不是只传'泡馍'"
     )
