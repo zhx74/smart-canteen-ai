@@ -94,8 +94,12 @@ async def search_dishes(keyword: str = "") -> str:
         return f'没有找到与"{keyword}"相关的在售菜品，可以换个关键词试试。'
 
     # 最多给模型 5 条，防止上下文被撑爆，也逼它回答精炼
+    # 字段级兜底：name/description 的空串按"缺失"处理；
+    # price 单独用 `is not None` 判 —— **「0 元」是合法价格**，用 `or` 会把它误兜成 '--'。
     lines = [
-        f"{i}. {d.get('name')} - ¥{d.get('price')}：{d.get('description') or '暂无简介'}"
+        f"{i}. {d.get('name') or '未命名菜品'} - "
+        f"¥{d.get('price') if d.get('price') is not None else '--'}"
+        f"：{d.get('description') or '暂无简介'}"
         for i, d in enumerate(dishes[:5], 1)
     ]
     total = len(dishes)
@@ -130,7 +134,7 @@ async def get_order_status(order_id: int) -> str:
 
     return (
         f"【订单详情】\n"
-        f"订单号：{order.get('number')}\n"
+        f"订单号：{order.get('number') or '未知'}\n"
         f"状态：{status}\n"
         f"收货人：{order.get('consignee') or '未知'}\n"
         f"地址：{order.get('address') or '未知'}\n"
@@ -174,7 +178,24 @@ async def search_knowledge(query: str) -> str:
         log.info("[rag] 检索「%s」无命中", query[:30])
         return f'知识库中没有找到与"{query}"相关的信息，建议用户换个问法或咨询食堂服务台。'
 
-    # 溯源日志：命中来自哪个文件的哪个区块、相似度多少
-    for h in rich:
-        log.info("[rag] 命中 %.3f < %s · %s >", h["score"], h["source"], h["section"])
-    return "\n\n---\n\n".join(h["text"] for h in rich)
+    # 取值与拼装同样要兜：rag 返回结构的键名一旦漂移（比如 text 被改名），下面就是
+    # KeyError —— 而它原本在 try/except 之外，会一路冒到 graph 外面，最后只剩中间件
+    # 那句泛化的"这个查询暂时失败了"。在这里兜住能给出更准确的"知识库服务不可用"。
+    # 字段一律 .get()，避免日志行本身成为新的崩溃点。
+    try:
+        # 溯源日志：命中来自哪个文件的哪个区块、相似度多少
+        for h in rich:
+            log.info(
+                "[rag] 命中 %.3f < %s · %s >",
+                h.get("score") or 0,
+                h.get("source") or "?",
+                h.get("section") or "?",
+            )
+        texts = [t for t in (h.get("text") or "" for h in rich) if t.strip()]
+        if not texts:
+            log.warning("[rag] 命中 %d 条但 text 均为空（结构漂移？）", len(rich))
+            return "知识库中的相关内容暂时无法读取，建议用户换个问法或咨询食堂服务台。"
+        return "\n\n---\n\n".join(texts)
+    except Exception as e:
+        log.exception("[rag] 结果拼装异常（降级返回）: %s", e)
+        return "知识库服务暂时不可用，请稍后再试。"
