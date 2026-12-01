@@ -36,8 +36,16 @@ async def call_java(path: str) -> dict:
     """
     # 分项设超时：read 给 10s（Java 是内网同步接口，正常毫秒级，10s 已是几十倍余量），
     # connect 收到 3s —— 传单个数字会让四项全等于该值，Java 没起时"连接被拒"要白等 10s。
+    #
+    # trust_env=False：内网调用绝不交给系统代理。
+    # httpx 默认 trust_env=True 会读 all_proxy / http_proxy —— 环境里一旦是 socks5://，
+    # localhost:8080 的请求会被丢给代理，表现为"超时/连不上"，而不是明确的连接拒绝。
+    # （config.py 已在入口摘掉 socks 变量，这里是第二道保险：别的入口/测试脚本直接用
+    #   call_java 时也不会被环境带偏。）
     async with httpx.AsyncClient(
-        base_url=config.JAVA_API_BASE, timeout=httpx.Timeout(10, connect=3)
+        base_url=config.JAVA_API_BASE,
+        timeout=httpx.Timeout(10, connect=3),
+        trust_env=False,
     ) as client:
         # 用户端 JWT 的请求头名是 "authentication"（"token" 是管理端专用，别搞混）
         resp = await client.get(path, headers={"authentication": user_token.get()})

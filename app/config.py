@@ -7,6 +7,29 @@ from dotenv import load_dotenv
 # 加载项目根目录下的 .env
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
+# ---------------------------------------------------------------------------
+# 摘掉 SOCKS 类型代理：否则 httpx 在「构造客户端」阶段就会 ImportError
+#
+# 现象：终端里存在 all_proxy=socks5://...（或 ALL_PROXY）时，httpx 会把传输层切成
+# SOCKS 并强制 import socksio，没装就抛：
+#     ImportError: Using SOCKS proxy, but the 'socksio' package is not installed.
+# 而 ChatOpenAI 是在 create_canteen_agent -> _build_llm() 里构造的 —— 于是整个 AI 服务
+# 对外表现为「每次请求 0.07s 秒失败」，再被 main.py 的兜底压成「AI 服务暂时不可用」，
+# 真正原因完全看不见（实测踩过，排了半天）。
+#
+# 为什么摘掉而不是装 socksio：
+#   1) 本项目的出网依赖（DeepSeek / DashScope）都在国内，不需要走 SOCKS；
+#   2) 装了 socksio 只是让「构造」这一步通过 —— Java 是 localhost:8080 的内网接口，
+#      请求仍会被交给代理，故障就从「秒挂」变成「工具超时」，更难查；
+#   3) 只清 socks:// 开头的，http_proxy / https_proxy 原样保留，不影响其它用法。
+for _proxy_var in ("all_proxy", "ALL_PROXY"):
+    _proxy_val = os.environ.get(_proxy_var, "")
+    if _proxy_val.lower().startswith("socks"):
+        os.environ.pop(_proxy_var, None)
+        # 这里用 print 而不是 logging：config 在日志配置之前就被 import，
+        # 必须保证「即使 handler 还没挂上，这行也能在终端看见」。
+        print(f"[config] 忽略 {_proxy_var}={_proxy_val}：SOCKS 代理需 socksio，已改为直连")
+
 # ---- 对话模型（DeepSeek） ----
 DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "deepseek-chat")
