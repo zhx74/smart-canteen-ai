@@ -21,8 +21,19 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 #   1) 本项目的出网依赖（DeepSeek / DashScope）都在国内，不需要走 SOCKS；
 #   2) 装了 socksio 只是让「构造」这一步通过 —— Java 是 localhost:8080 的内网接口，
 #      请求仍会被交给代理，故障就从「秒挂」变成「工具超时」，更难查；
-#   3) 只清 socks:// 开头的，http_proxy / https_proxy 原样保留，不影响其它用法。
-for _proxy_var in ("all_proxy", "ALL_PROXY"):
+#   3) http_proxy/https_proxy 若本身是 http:// 的，原样保留，不影响正常用法。
+#
+# 为什么三个名字都要查：触发的是哪一个是**不确定**的 —— 实测
+#   all_proxy=socks5://  → 必炸（生成 all:// 挂载，覆盖所有协议）
+#   HTTP_PROXY=socks5:// → 不炸（只影响 http:// 请求，构造期不建 socks 传输）
+# 而用户机器上「哪个变量被设过」完全看当时怎么配的代理（有人写 all_proxy，
+# 有人直接改 HTTP_PROXY 的值），所以三个都扫一遍，命中就摘。
+# Windows 下 os.environ 大小写不敏感，小写名即可摘掉对应的大写项；
+# 另外列一遍大写名是为了在 Linux/macOS 上同样生效。
+_SOCKS_PROXY_VARS = ("all_proxy", "http_proxy", "https_proxy",
+                     "ALL_PROXY", "HTTP_PROXY", "HTTPS_PROXY")
+
+for _proxy_var in _SOCKS_PROXY_VARS:
     _proxy_val = os.environ.get(_proxy_var, "")
     if _proxy_val.lower().startswith("socks"):
         os.environ.pop(_proxy_var, None)
